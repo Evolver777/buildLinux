@@ -1,0 +1,81 @@
+name: Build Alpine ISO
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v3
+
+    - name: Install required tools
+      run: |
+        sudo apt update
+        sudo apt install -y squashfs-tools xorriso syslinux mtools gcc make wget curl
+
+    - name: Prepare Alpine rootfs
+      run: |
+        mkdir -p alpine_build/rootfs
+        wget -q https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.22.1-x86_64.tar.gz
+        sudo tar -xzf alpine-minirootfs-3.22.1-x86_64.tar.gz -C alpine_build/rootfs
+
+    - name: Chroot and install packages
+      run: |
+        sudo mount --bind /dev alpine_build/rootfs/dev
+        sudo mount --bind /proc alpine_build/rootfs/proc
+        sudo mount --bind /sys alpine_build/rootfs/sys
+        sudo chroot alpine_build/rootfs /bin/sh -c "
+          apk update
+          apk add alpine-base bash ncurses python3 py3-pip smartmontools hdparm nvme-cli build-base ncurses-dev
+          pip install requests psutil
+        
+          chmod +x /etc/local.d/water.start
+          rc-update add local default
+        "
+        sudo umount alpine_build/rootfs/dev
+        sudo umount alpine_build/rootfs/proc
+        sudo umount alpine_build/rootfs/sys
+
+    - name: Build squashfs
+      run: |
+        mkdir -p alpine_build/iso
+        sudo mksquashfs alpine_build/rootfs alpine_build/iso/rootfs.squashfs -comp xz
+
+    - name: Add kernel & initramfs
+      run: |
+        wget -q https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-standard-3.22.1-x86_64.iso
+        mkdir mnt && sudo mount -o loop alpine-standard-3.22.1-x86_64.iso mnt
+        cp mnt/boot/vmlinuz-lts alpine_build/iso/
+        cp mnt/boot/initramfs-lts alpine_build/iso/
+        sudo umount mnt
+
+    - name: Configure bootloader
+      run: |
+        mkdir -p alpine_build/iso/boot/isolinux
+        cp /usr/lib/ISOLINUX/isolinux.bin alpine_build/iso/boot/isolinux/
+        cp /usr/lib/syslinux/modules/bios/* alpine_build/iso/boot/isolinux/
+        echo "UI menu.c32
+PROMPT 0
+TIMEOUT 50
+DEFAULT alpine
+LABEL alpine
+  KERNEL /vmlinuz-lts
+  INITRD /initramfs-lts
+  APPEND root=/dev/ram0 alpine_dev=cdrom modules=loop,squashfs,sd-mod,usb-storage quiet" > alpine_build/iso/boot/isolinux/isolinux.cfg
+
+    - name: Build final ISO
+      run: |
+        xorriso -as mkisofs -o alpine_custom.iso \
+          -b boot/isolinux/isolinux.bin \
+          -c boot/isolinux/boot.cat \
+          -no-emul-boot -boot-load-size 4 -boot-info-table alpine_build/iso
+
+    - name: Upload ISO artifact
+      uses: actions/upload-artifact@v3
+      with:
+        name: alpine-custom-iso
+        path: alpine_custom.iso
